@@ -15,6 +15,10 @@ from datetime import datetime
 from ..utils.logger import app_logger as logger
 from .version_cache import _parse_version
 
+# 本地维护修改包含远端稳定标签查询和按需拉取。
+
+_STABLE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+
 
 class GitManager:
     """Git 操作管理器"""
@@ -613,13 +617,34 @@ class GitManager:
         
         if force_refresh:
             logger.info(f"[GitManager] 强制全量刷新: {version_type}")
-            cache.clear_cache(self._repo_path_str, version_type)
+            if version_type != "stable":
+                cache.clear_cache(self._repo_path_str, version_type)
         
         if version_type == 'stable':
             return self._get_versions_stable_incremental(cache, page, page_size, force_refresh)
         else:
             return self._get_versions_dev_incremental(cache, page, page_size, branch, force_refresh)
     
+    def _get_remote_stable_tags(self) -> Dict:
+        """读取远端稳定版引用，无需下载 Git 对象。"""
+        result = self._run_git_command(['ls-remote', '--tags', 'origin', 'refs/tags/v*'])
+        refs = {}
+        peeled = {}
+        if result["success"]:
+            for line in result["output"].splitlines():
+                commit, separator, ref = line.partition("\t")
+                is_peeled = ref.endswith('^{}')
+                tag = ref.removeprefix('refs/tags/').removesuffix('^{}')
+                if (separator and ref.startswith('refs/tags/') and _STABLE_TAG.fullmatch(tag)
+                        and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit)):
+                    target = peeled if is_peeled else refs
+                    target[tag] = commit
+            for tag, commit in peeled.items():
+                if tag in refs:
+                    refs[tag] = commit
+            logger.info(f"[GitManager] 远端稳定标签查询成功: {len(refs)} 个")
+        return {**result, "tags": refs}
+
     def _get_versions_stable_incremental(self, cache, page: int, page_size: int, force_refresh: bool) -> Dict:
         """
         增量获取 stable 版本列表
@@ -637,8 +662,11 @@ class GitManager:
         """
         from .version_cache import STABLE_CACHE_DURATION
         
+        cached_details = {
+            tag: row for tag, row in cache.get_all_cached_tags(self._repo_path_str).items()
+            if _STABLE_TAG.fullmatch(tag)
+        }
         if not force_refresh:
-            cached_details = cache.get_all_cached_tags(self._repo_path_str)
             
             if cached_details:
                 cache_age = cache.get_cache_age(self._repo_path_str, "stable")
@@ -678,102 +706,93 @@ class GitManager:
                 }
         
         try:
-            fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
-            if not fetch_result["success"]:
-                error_msg = fetch_result.get('error', '')
-                if self._is_ownership_error(error_msg):
-                    return {
-                        "versions": [],
-                        "has_more": False,
-                        "error_type": "ownership",
-                        "error": error_msg,
-                        "repo_path": str(self.repo_path) if self.repo_path else ""
+            remote = self._get_remote_stable_tags()
+            local = self._run_git_command(['tag', '-l', '--sort=-version:refname'])
+            if not local["success"]:
+                raise RuntimeError(local["error"])
+
+            local_tags = {tag for tag in local["output"].splitlines() if _STABLE_TAG.fullmatch(tag)}
+            remote_tags = remote["tags"]
+            if not remote["success"]:
+                logger.warning(f"[GitManager] 查询远端稳定标签失败，保留缓存: {remote.get('error', '')}")
+
+            all_tags = local_tags | remote_tags.keys()
+            new_details = {}
+            for tag in sorted(all_tags, key=_parse_version, reverse=True):
+                remote_hash = remote_tags.get(tag)
+                cached = cached_details.get(tag)
+                if (cached and (not remote_hash or cached.get("fullHash") == remote_hash)
+                        and not (cached.get("remoteOnly") and tag in local_tags)):
+                    continue
+
+                details = self._get_tag_info(tag) if tag in local_tags else None
+                if remote_hash and (not details or details["fullHash"] != remote_hash):
+                    details = {
+                        "id": remote_hash[:9],
+                        "tag": tag,
+                        "fullHash": remote_hash,
+                        "timestamp": "",
+                        "message": f"ComfyUI {tag}",
+                        "type": "stable",
+                        "author": "",
+                        "remoteOnly": True,
                     }
-            
-            result = self._run_git_command(['tag', '-l', '--sort=-version:refname'])
-            if not result["success"]:
-                error_msg = result["error"]
-                if self._is_ownership_error(error_msg):
-                    return {
-                        "versions": [],
-                        "has_more": False,
-                        "error_type": "ownership",
-                        "error": error_msg,
-                        "repo_path": str(self.repo_path) if self.repo_path else ""
-                    }
-                raise Exception(error_msg)
-            
-            all_tags = result["output"].split('\n') if result["output"] else []
-            all_tags = [t for t in all_tags if t]
-            
-            if not all_tags:
+                if details:
+                    new_details[tag] = details
+
+            if new_details:
+                try:
+                    service = self._get_release_notes_service()
+                    release_notes = service.get_release_notes(list(new_details))
+                    for tag, details in new_details.items():
+                        release = release_notes.get(tag)
+                        if release:
+                            details["releaseNotesHtml"] = release.release_notes_html
+                            details["releaseName"] = release.name
+                            details["releaseUrl"] = release.url
+                            if release.published_at:
+                                details["publishedAt"] = release.published_at
+                                if not details["timestamp"]:
+                                    details["timestamp"] = release.published_at
+                except Exception as e:
+                    logger.warning(f"[GitManager] 获取 Release Notes 失败: {e}")
+
+            if remote["success"]:
+                if new_details:
+                    cache.set_tag_details(self._repo_path_str, new_details, list(new_details))
+                else:
+                    cache.touch_cache_timestamp(self._repo_path_str, "stable")
+                if force_refresh:
+                    cache.set_last_full_refresh(self._repo_path_str, "stable")
+
+            details = {**cached_details, **new_details}
+            if remote["success"]:
+                details = {tag: row for tag, row in details.items() if tag in all_tags}
+            sorted_tags = sorted(details, key=_parse_version, reverse=True)
+            start_idx = (page - 1) * page_size
+            end_idx = start_idx + page_size
+
+            if not sorted_tags:
+                error = remote.get("error") or "仓库中没有任何标签（稳定版本）"
                 return {
                     "versions": [],
                     "has_more": False,
-                    "error_type": "no_tags",
-                    "error": "仓库中没有任何标签（稳定版本）",
-                    "repo_path": str(self.repo_path) if self.repo_path else ""
+                    "error_type": "unknown" if not remote["success"] else "no_tags",
+                    "error": error,
+                    "repo_path": str(self.repo_path),
                 }
-            
-            cached_details = cache.get_all_cached_tags(self._repo_path_str)
-            all_known_tags = cache.get_all_known_tags(self._repo_path_str)
-            
-            new_tags = [t for t in all_tags if t not in all_known_tags]
-            
-            if new_tags:
-                logger.info(f"[GitManager] 发现 {len(new_tags)} 个新标签，开始增量获取")
-                
-                new_details = {}
-                release_notes_service = self._get_release_notes_service()
-                
-                for tag in new_tags:
-                    tag_info = self._get_tag_info(tag)
-                    if tag_info:
-                        new_details[tag] = tag_info
-                
-                if new_details:
-                    try:
-                        version_tags = list(new_details.keys())
-                        release_notes = release_notes_service.get_release_notes(version_tags)
-                        
-                        for tag, details in new_details.items():
-                            normalized_tag = release_notes_service._normalize_version(tag)
-                            if normalized_tag in release_notes:
-                                release_info = release_notes[normalized_tag]
-                                details['releaseNotesHtml'] = release_info.release_notes_html
-                                details['releaseName'] = release_info.name
-                                details['releaseUrl'] = release_info.url
-                                if release_info.published_at:
-                                    details['publishedAt'] = release_info.published_at
-                    except Exception as e:
-                        logger.warning(f"[GitManager] 获取 Release Notes 失败: {e}")
-                
-                cache.set_tag_details(self._repo_path_str, new_details, all_tags)
-                
-                if force_refresh:
-                    cache.set_last_full_refresh(self._repo_path_str, "stable")
-            
-            cached_details = cache.get_all_cached_tags(self._repo_path_str)
-            
-            sorted_tags = sorted(cached_details.keys(), key=_parse_version, reverse=True)
-            
-            start_idx = (page - 1) * page_size
-            end_idx = start_idx + page_size
-            page_tags = sorted_tags[start_idx:end_idx]
-            
-            versions = [cached_details[tag] for tag in page_tags if tag in cached_details]
-            
+
             return {
-                "versions": versions,
+                "versions": [details[tag] for tag in sorted_tags[start_idx:end_idx]],
                 "has_more": end_idx < len(sorted_tags),
-                "fromCache": len(new_tags) == 0,
+                "fromCache": not remote["success"],
                 "cacheAge": cache.get_cache_age(self._repo_path_str, "stable"),
                 "isUpdating": False,
-                "totalCached": len(cached_details),
-                "newTagsCount": len(new_tags),
-                "needBackgroundUpdate": False
+                "totalCached": len(sorted_tags),
+                "newTagsCount": len(new_details),
+                "needBackgroundUpdate": False,
             }
-            
+
         except Exception as e:
             error_msg = str(e)
             logger.error(f"[GitManager] 获取 stable 版本列表失败: {error_msg}")
@@ -806,90 +825,17 @@ class GitManager:
         """
         def _update_task():
             try:
-                logger.debug(f"[GitManager] 后台更新 stable 版本开始")
-                
-                fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
-                if not fetch_result["success"]:
-                    error_msg = fetch_result.get('error', '')
-                    if self._is_ownership_error(error_msg):
-                        logger.warning(f"[GitManager] 后台更新失败（权限问题）: {error_msg}")
-                        return
-                
-                result = self._run_git_command(['tag', '-l', '--sort=-version:refname'])
-                if not result["success"]:
-                    logger.warning(f"[GitManager] 后台更新失败: {result.get('error', '')}")
-                    return
-                
-                all_tags = result["output"].split('\n') if result["output"] else []
-                all_tags = [t for t in all_tags if t]
-                
-                if not all_tags:
-                    return
-                
-                all_known_tags = cache.get_all_known_tags(self._repo_path_str)
-                new_tags = [t for t in all_tags if t not in all_known_tags]
-                
-                if new_tags:
-                    logger.info(f"[GitManager] 后台更新发现 {len(new_tags)} 个新标签")
-                    
-                    new_details = {}
-                    release_notes_service = self._get_release_notes_service()
-                    
-                    for tag in new_tags:
-                        tag_info = self._get_tag_info(tag)
-                        if tag_info:
-                            new_details[tag] = tag_info
-                    
-                    if new_details:
-                        try:
-                            version_tags = list(new_details.keys())
-                            release_notes = release_notes_service.get_release_notes(version_tags)
-                            
-                            for tag, details in new_details.items():
-                                normalized_tag = release_notes_service._normalize_version(tag)
-                                if normalized_tag in release_notes:
-                                    release_info = release_notes[normalized_tag]
-                                    details['releaseNotesHtml'] = release_info.release_notes_html
-                                    details['releaseName'] = release_info.name
-                                    details['releaseUrl'] = release_info.url
-                                    if release_info.published_at:
-                                        details['publishedAt'] = release_info.published_at
-                        except Exception as e:
-                            logger.warning(f"[GitManager] 后台更新获取 Release Notes 失败: {e}")
-                    
-                    cache.set_tag_details(self._repo_path_str, new_details, all_tags)
-                    
-                    with self._background_update_lock:
-                        callbacks = self._background_update_callbacks.copy()
-                    
-                    cached_details = cache.get_all_cached_tags(self._repo_path_str)
-                    sorted_tags = sorted(cached_details.keys(), key=_parse_version, reverse=True)
-                    start_idx = (page - 1) * page_size
-                    end_idx = start_idx + page_size
-                    page_tags = sorted_tags[start_idx:end_idx]
-                    versions = [cached_details[tag] for tag in page_tags if tag in cached_details]
-                    
-                    update_data = {
-                        "versions": versions,
-                        "has_more": end_idx < len(sorted_tags),
-                        "totalCached": len(cached_details),
-                        "newTagsCount": len(new_tags)
-                    }
-                    
-                    for callback in callbacks.values():
-                        try:
-                            callback('stable', page, update_data)
-                        except Exception as cb_error:
-                            logger.warning(f"[GitManager] 后台更新回调执行失败: {cb_error}")
-                    
-                    logger.debug(f"[GitManager] 后台更新 stable 版本完成")
-                else:
-                    cache.touch_cache_timestamp(self._repo_path_str, "stable")
-                    logger.debug(f"[GitManager] 后台更新完成，无新标签，已更新时间戳")
-                    
+                result = self._get_versions_stable_incremental(cache, page, page_size, force_refresh=True)
+                with self._background_update_lock:
+                    callbacks = self._background_update_callbacks.copy()
+                for callback in callbacks.values():
+                    try:
+                        callback('stable', page, result)
+                    except Exception as e:
+                        logger.warning(f"[GitManager] 后台更新回调执行失败: {e}")
             except Exception as e:
-                logger.error(f"[GitManager] 后台更新任务异常: {str(e)}")
-        
+                logger.error(f"[GitManager] 后台更新任务异常: {e}")
+
         thread = threading.Thread(target=_update_task, daemon=True)
         thread.start()
     
@@ -1587,6 +1533,36 @@ class GitManager:
             logger.error(f"[GitManager] 获取当前 commit 失败: {str(e)}")
             return None
     
+    def _prepare_stable_target(self, version_id: str) -> Optional[Dict]:
+        """切换远端稳定版前，按标签获取并验证提交。"""
+        details = self._get_version_cache().get_all_cached_tags(self._repo_path_str)
+        for tag, row in details.items():
+            commit = row.get("fullHash", "")
+            if (version_id in (row.get("id"), commit, tag)
+                    and _STABLE_TAG.fullmatch(tag)
+                    and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit)):
+                break
+        else:
+            return None
+
+        ref = f"refs/tags/{tag}"
+        verify = ['rev-parse', '--verify', f'{ref}^{{commit}}']
+        local = self._run_git_command(verify)
+        if not local["success"]:
+            shallow = self._run_git_command(['rev-parse', '--is-shallow-repository'])
+            fetch = ['fetch', '--no-tags', '--no-write-fetch-head',
+                     '--no-auto-maintenance', '--no-recurse-submodules', '--refmap=']
+            if shallow["success"] and shallow["output"] == "true":
+                fetch = ['-c', 'fetch.negotiationAlgorithm=noop', *fetch, '--refetch', '--depth=1']
+            fetched = self._run_git_command([*fetch, 'origin', f'{ref}:{ref}'], timeout=120)
+            if not fetched["success"]:
+                return {"success": False, "message": f"下载稳定版 {tag} 失败: {fetched.get('error', '')}"}
+            local = self._run_git_command(verify)
+
+        if not local["success"] or local.get("output") != commit:
+            return {"success": False, "message": f"稳定版 {tag} 的提交与刷新结果不一致，请重新刷新列表"}
+        return {"success": True, "commit": commit}
+
     def switch_version(self, version_id: str, force: bool = False) -> Dict:
         """
         切换版本（保持在当前分支上，避免进入游离状态）
@@ -1603,20 +1579,27 @@ class GitManager:
             before_hash = before_result.get('output', 'unknown') if before_result['success'] else 'unknown'
             logger.dev(f"[GitManager] 版本切换开始 | 目标: {version_id} | 当前 HEAD: {before_hash}")
             
-            fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
-            if not fetch_result["success"]:
-                error_msg = fetch_result.get('error', '')
-                logger.warning(f"[GitManager] 拉取更新失败: {error_msg}")
+            stable_target = self._prepare_stable_target(version_id)
+            if stable_target is not None:
+                if not stable_target["success"]:
+                    return stable_target
+                version_id = stable_target["commit"]
+            else:
+                fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
+                if not fetch_result["success"]:
+                    error_msg = fetch_result.get('error', '')
+                    logger.warning(f"[GitManager] 拉取更新失败: {error_msg}")
                 
-                # 检查是否为 fetch ref 错误（远程分支被 force push）
-                if self._is_fetch_ref_error(error_msg):
-                    logger.info("[GitManager] 检测到远程分支引用冲突，尝试自动修复...")
-                    if self._fix_fetch_ref_error():
-                        logger.info("[GitManager] 修复成功，重试拉取...")
-                        fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
-                        if fetch_result["success"]:
-                            logger.info("[GitManager] 重试拉取成功")
+                    # 检查是否为 fetch ref 错误（远程分支被 force push）
+                    if self._is_fetch_ref_error(error_msg):
+                        logger.info("[GitManager] 检测到远程分支引用冲突，尝试自动修复...")
+                        if self._fix_fetch_ref_error():
+                            logger.info("[GitManager] 修复成功，重试拉取...")
+                            fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
+                            if fetch_result["success"]:
+                                logger.info("[GitManager] 重试拉取成功")
             
+
             # 检查是否有 untracked 文件可能冲突
             # 先尝试切换，如果失败则 stash 后重试
             if force:
@@ -1796,6 +1779,8 @@ class GitManager:
                     "message": f"更新远端地址失败: {result['error']}"
                 }
             
+            self.clear_version_cache("stable")
+
             # 拉取新远端的更新（使用 --prune 清理远程已删除的分支引用）
             fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
             if not fetch_result["success"]:
