@@ -28,7 +28,7 @@ pynvml>=11.5.0
 wmi>=1.5.1; sys_platform == 'win32'
 
 # .NET Runtime Bridge (for LibreHardwareMonitor)
-pythonnet>=3.0.0; sys_platform == 'win32'
+pythonnet==3.0.5; sys_platform == 'win32'
 
 # AMD GPU Monitoring (Optional)
 # Note: AMD GPU monitoring requires additional setup
@@ -64,3 +64,5 @@ pyyaml>=6.0
 
 # Version Parsing
 packaging>=21.0
+# System recycle bin for gallery deletions
+Send2Trash>=1.8.3; sys_platform == 'win32'

@@ -13,7 +13,7 @@ from backend.src.utils.logger import app_logger as logger
 class UpdateChecker:
     """版本检查器"""
     
-    VERSION_JSON_URL = "https://raw.githubusercontent.com/Allen-xxa/ComfyNexus/main/version.json"
+    VERSION_JSON_URL = "https://raw.githubusercontent.com/icelisten/ComfyNexus_Continued/refs/heads/maintenance/stable-refresh/version.json"
     REQUEST_TIMEOUT = 15
     
     def __init__(self, settings_manager=None):

@@ -6,11 +6,12 @@ Updater.exe 打包配置
 """
 
 import os
+import sys
 from pathlib import Path
 
-block_cipher = None
-
 project_root = Path(SPECPATH).parent.parent
+ssl_policy = Path(sys.base_prefix) / 'Lib' / 'codex-rejected-cas.pem'
+ssl_data = [(str(ssl_policy), '.')] if ssl_policy.is_file() else []
 
 a = Analysis(
     [str(project_root / 'backend' / 'updater' / 'updater.py')],
@@ -18,14 +19,13 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(project_root / 'dist' / 'app-icon.png'), 'dist'),
-    ],
+    ] + ssl_data,
     hiddenimports=[
         'webview',
         'webview.platforms',
         'webview.platforms.winforms',
         'clr',
         'System',
-        'System.Windows.Forms',
     ],
     hookspath=[],
     hooksconfig={},
@@ -44,9 +44,6 @@ a = Analysis(
         'PySide2',
         'PySide6',
     ],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
 
@@ -70,7 +67,7 @@ if _os.path.isdir(_webview_lib) and _os.path.isdir(_netcore_dir):
 a.binaries = [item for item in a.binaries if not item[0].endswith('.bak')]
 a.datas = [item for item in a.datas if not item[0].endswith('.bak')]
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,

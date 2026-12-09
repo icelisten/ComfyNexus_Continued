@@ -240,7 +240,7 @@ ${formData.additionalInfo || t('common.placeholder.none')}
       labels: labelMap[formData.type]
     })
 
-    return `https://github.com/Allen-xxa/ComfyNexus/issues/new?${params.toString()}`
+    return `https://github.com/icelisten/ComfyNexus_Continued/issues/new?${params.toString()}`
   }
 
   // 提交反馈

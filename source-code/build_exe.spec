@@ -2,7 +2,9 @@
 import os
 import sys
 
-block_cipher = None
+# Preserve the interpreter's separate SSL trust policy, if present.
+ssl_policy = os.path.join(sys.base_prefix, 'Lib', 'codex-rejected-cas.pem')
+ssl_data = [(ssl_policy, '.')] if os.path.isfile(ssl_policy) else []
 
 a = Analysis(
     ['backend/main.py'],
@@ -15,10 +17,12 @@ a = Analysis(
         ('backend/__init__.py', 'backend'),
         (os.path.join('backend', 'src'), os.path.join('backend', 'src')),
         (os.path.join('backend', 'models', 'nsfw.onnx'), os.path.join('models')),
-        (os.path.join('backend', 'lib', 'LibreHardwareMonitor'), os.path.join('lib', 'LibreHardwareMonitor')),
-        (os.path.join('backend', 'lib', 'librehardwaremonitorlib', 'runtimes'), os.path.join('lib', 'librehardwaremonitorlib', 'runtimes')),
         (os.path.join('backend', 'lib', 'webview2_netcore'), os.path.join('backend', 'lib', 'webview2_netcore')),
-    ],
+    ] + [
+        (os.path.join('backend', relative), relative)
+        for relative in ('lib/LibreHardwareMonitor', 'lib/librehardwaremonitorlib/runtimes')
+        if os.path.isdir(os.path.join('backend', relative))
+    ] + ssl_data,
     hiddenimports=[
         'webview',
         'webview.platforms.winforms',
@@ -64,7 +68,7 @@ a = Analysis(
     hookspath=[os.path.join(os.path.abspath('.'), 'hooks')],
     hooksconfig={},
     runtime_hooks=[],
-    excludedimports=[],
+    excludes=[],
     noarchive=False,
 )
 
@@ -160,6 +164,7 @@ def filter_bloat(items_list, item_type='datas'):
     return filtered
 
 a.datas = filter_bloat(a.datas, 'datas')
+a.datas = [item for item in a.datas if "__pycache__" not in item[0].replace("\\","/").split("/")]
 a.binaries = filter_bloat(a.binaries, 'binaries')
 
 # ============================================
@@ -266,7 +271,7 @@ for _wf_path in _winforms_candidates:
             print(f"[spec] .NET 8: winforms.py patched: {_wf_path}")
         break
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
@@ -285,13 +290,11 @@ exe = EXE(
     entitlements_file=None,
     icon='icon.ico',
     uac_admin=True,
-    manifest='backend/uac.manifest',
 )
 
 coll = COLLECT(
     exe,
     a.binaries,
-    a.zipfiles,
     a.datas,
     strip=False,
     upx=True,

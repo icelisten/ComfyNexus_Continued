@@ -9,6 +9,8 @@ import threading
 import logging
 from pathlib import Path
 
+APP_TITLE = "ComfyNexus Continued"
+
 
 def safe_print(text):
     """
@@ -381,7 +383,7 @@ def main():
     if sys.platform == "win32":
         from backend.src.utils.single_instance import ensure_single_instance
         
-        is_first, instance_manager = ensure_single_instance("ComfyNexus")
+        is_first, instance_manager = ensure_single_instance(APP_TITLE)
         
         if not is_first:
             safe_print("=" * 60)
@@ -531,12 +533,12 @@ def main():
         logger.info("安全模式已启用，GPU 禁用参数已通过源码 patch 注入")
     
     # 配置 WebView2 用户数据文件夹（用于保存下载路径等偏好设置）
-    # 使用 %LOCALAPPDATA%\ComfyNexus\webview2 避免非 ASCII 路径导致的问题
+    # 使用 %LOCALAPPDATA%\ComfyNexus-Continued\webview2 避免非 ASCII 路径导致的问题
     # （如桌面路径含中文时 WebView2 初始化异常）
     # %LOCALAPPDATA% 不需要管理员权限，不会被磁盘清理工具删除
     local_app_data = os.environ.get('LOCALAPPDATA')
     if local_app_data:
-        user_data_dir = Path(local_app_data) / 'ComfyNexus' / 'webview2'
+        user_data_dir = Path(local_app_data) / 'ComfyNexus-Continued' / 'webview2'
     else:
         user_data_dir = base_path / 'data' / 'webview2'
     user_data_dir.mkdir(parents=True, exist_ok=True)
@@ -797,7 +799,7 @@ def main():
     # 创建窗口（连接到自定义HTTP服务器）
     # 注意：pywebview 使用逻辑像素（在 DPI 感知模式下）
     window = webview.create_window(
-        title='ComfyNexus',
+        title=APP_TITLE,
         url=http_server.get_url(),  # 使用自定义服务器URL
         width=logical_width,
         height=logical_height,
@@ -989,7 +991,7 @@ def main():
             
             for attempt in range(max_retries):
                 time.sleep(retry_interval)
-                hwnd = user32.FindWindowW(None, "ComfyNexus")
+                hwnd = user32.FindWindowW(None, APP_TITLE)
                 if hwnd and hwnd != 0:
                     break
             
@@ -1102,7 +1104,7 @@ def main():
             max_retries = 5
             main_hwnd = 0
             for attempt in range(max_retries):
-                main_hwnd = user32.FindWindowW(None, "ComfyNexus")
+                main_hwnd = user32.FindWindowW(None, APP_TITLE)
                 if main_hwnd and main_hwnd != 0:
                     break
                 time.sleep(0.1)
