@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { BrowserRouter } from 'react-router-dom'
 import VersionManagePage from './VersionManagePage'
 import { useVersionStore } from '@/stores/useVersionStore'
@@ -50,8 +50,8 @@ const mockVersionStore = {
   remoteInfo: null,
   loading: false,
   error: null,
-  initialized: true,
-  gitOwnershipError: false,
+  listErrors: { stable: null, dev: null },
+  applyBackgroundUpdate: vi.fn(),
   isFixing: false,
   branches: null,
   pagination: {
@@ -172,7 +172,6 @@ describe('VersionManagePage', () => {
       ...mockVersionStore,
       remoteInfo: mockRemoteInfo,
       branches: mockBranches,
-      initialized: true,
     })
 
     render(
@@ -185,11 +184,53 @@ describe('VersionManagePage', () => {
     expect(screen.getByText('https://github.com/comfyanonymous/ComfyUI.git')).toBeInTheDocument()
   })
 
+  it('keeps a development fetch error off the stable tab', () => {
+    vi.mocked(useVersionStore).mockReturnValue({
+      ...mockVersionStore,
+      listErrors: {
+        stable: null,
+        dev: { errorType: 'fetch_failed', error: 'fatal: early EOF' },
+      },
+    })
+
+    render(
+      <BrowserRouter>
+        <VersionManagePage />
+      </BrowserRouter>
+    )
+
+    expect(screen.queryByText('fatal: early EOF')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('version.dev'))
+    expect(screen.getByText('fatal: early EOF')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'version.refresh' }))
+    expect(mockVersionStore.refreshVersions).toHaveBeenCalledWith('dev')
+  })
+
+  it('enables stable refresh while the development list is loading', () => {
+    vi.mocked(useVersionStore).mockReturnValue({
+      ...mockVersionStore,
+      pagination: {
+        ...mockVersionStore.pagination,
+        dev: { ...mockVersionStore.pagination.dev, loading: true },
+      },
+    })
+
+    render(
+      <BrowserRouter>
+        <VersionManagePage />
+      </BrowserRouter>
+    )
+
+    const button = screen.getByRole('button', { name: 'version.refresh' })
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+    expect(mockVersionStore.refreshVersions).toHaveBeenCalledWith('stable')
+  })
+
   it('应该显示错误信息', () => {
     vi.mocked(useVersionStore).mockReturnValue({
       ...mockVersionStore,
       error: '获取版本列表失败',
-      initialized: true,
     })
 
     render(
@@ -204,7 +245,6 @@ describe('VersionManagePage', () => {
   it('应该显示稳定版和开发版标签页', () => {
     vi.mocked(useVersionStore).mockReturnValue({
       ...mockVersionStore,
-      initialized: true,
     })
 
     render(
@@ -235,7 +275,6 @@ describe('VersionManagePage', () => {
     vi.mocked(useVersionStore).mockReturnValue({
       ...mockVersionStore,
       versions: mockVersions,
-      initialized: true,
     })
 
     render(
@@ -252,7 +291,10 @@ describe('VersionManagePage', () => {
     vi.mocked(useVersionStore).mockReturnValue({
       ...mockVersionStore,
       loading: true,
-      initialized: false,
+      pagination: {
+        ...mockVersionStore.pagination,
+        stable: { ...mockVersionStore.pagination.stable, loading: true },
+      },
     })
 
     render(
@@ -269,7 +311,6 @@ describe('VersionManagePage', () => {
   it('应该在没有版本时显示空状态', () => {
     vi.mocked(useVersionStore).mockReturnValue({
       ...mockVersionStore,
-      initialized: true,
       versions: { stable: [], dev: [] },
     })
 
@@ -309,7 +350,6 @@ describe('VersionManagePage', () => {
       ...mockVersionStore,
       currentVersion: mockCurrentVersion,
       versions: mockVersions,
-      initialized: true,
     })
 
     render(
@@ -338,7 +378,6 @@ describe('VersionManagePage', () => {
     vi.mocked(useVersionStore).mockReturnValue({
       ...mockVersionStore,
       versions: mockVersions,
-      initialized: true,
     })
     
     vi.mocked(useWarningStore).mockReturnValue({

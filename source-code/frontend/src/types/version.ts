@@ -51,7 +51,7 @@ export interface ProcessStatus {
 export interface VersionListResponse {
   versions: VersionInfo[]
   hasMore: boolean
-  errorType?: 'ownership' | 'network' | 'branch_not_found' | 'no_tags' | 'no_commits' | 'no_environment' | 'unknown'
+  errorType?: 'ownership' | 'network' | 'branch_not_found' | 'no_tags' | 'no_commits' | 'no_environment' | 'fetch_failed' | 'unknown'
   error?: string
   repoPath?: string
   branch?: string

@@ -9,7 +9,9 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/Button'
 import { AlertCircle, RefreshCw, ExternalLink, Network, GitBranch, Tag } from 'lucide-react'
 
-type ErrorType = 'ownership' | 'network' | 'branch_not_found' | 'no_tags' | 'no_commits' | 'unknown'
+import type { VersionListResponse } from '@/types/version'
+
+type ErrorType = NonNullable<VersionListResponse['errorType']>
 
 interface GitErrorAlertProps {
   errorType: ErrorType

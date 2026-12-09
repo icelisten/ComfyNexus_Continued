@@ -8,11 +8,15 @@ import {
   RemoteInfo,
   BranchesData,
   SwitchProgress,
-  // VersionListResponse, // 暂未使用
+  VersionListResponse,
 } from '@/types/version'
 import * as versionApi from '@/services/versionApi'
 import { toast } from '@/utils/toast'
 import { useEnvStore } from './useEnvStore'
+
+type VersionType = VersionInfo['type']
+type VersionListError = Pick<VersionListResponse, 'errorType' | 'error' | 'branch' | 'repoPath'>
+type VersionListUpdate = VersionListResponse & { versionType: VersionType; page: number }
 
 interface VersionStore {
   // 状态
@@ -25,10 +29,8 @@ interface VersionStore {
   branches: BranchesData | null
   loading: boolean
   error: string | null
-  initialized: boolean
   
-  // Git 所有权错误状态
-  gitOwnershipError: boolean
+  listErrors: Record<VersionType, VersionListError | null>
   isFixing: boolean
   
   // 后台更新状态
@@ -45,8 +47,8 @@ interface VersionStore {
   
   // 缓存
   cache: {
-    timestamp: number
-    duration: number // 5分钟
+    stable: number
+    dev: number
   }
   
   // 版本切换卡片状态
@@ -58,16 +60,16 @@ interface VersionStore {
   fetchVersions: (type: 'stable' | 'dev', page?: number, forceRefresh?: boolean) => Promise<void>
   fetchCurrentVersion: () => Promise<void>
   fetchRemoteInfo: () => Promise<void>
-  fetchBranches: () => Promise<void>
+  fetchBranches: () => Promise<BranchesData | null>
   switchVersion: (version: VersionInfo) => Promise<void>
   switchBranch: (branchName: string) => Promise<void>
   updateRemoteUrl: (url: string) => Promise<void>
-  refreshVersions: () => Promise<void>
+  refreshVersions: (type?: VersionType) => Promise<void>
+  applyBackgroundUpdate: (update: VersionListUpdate) => void
   loadMore: (type: 'stable' | 'dev') => Promise<void>
   reset: () => void
   
   // Git 所有权相关操作
-  setGitOwnershipError: (error: boolean) => void
   fixGitOwnership: () => Promise<void>
   
   // 版本切换卡片操作
@@ -77,6 +79,60 @@ interface VersionStore {
 }
 
 const CACHE_DURATION = 5 * 60 * 1000 // 5分钟
+const PAGE_SIZE = 35
+const versionRequests = { stable: 0, dev: 0 }
+let branchRequest = 0
+
+function applyListResponse(
+  state: VersionStore,
+  type: VersionType,
+  page: number,
+  response: VersionListResponse,
+): Partial<VersionStore> {
+  const { errorType, error, branch, repoPath } = response
+  const listError = errorType && errorType !== 'no_environment'
+    ? { errorType, error: error || '获取版本列表失败', branch, repoPath }
+    : null
+  const status = {
+    listErrors: { ...state.listErrors, [type]: listError },
+    isBackgroundUpdating: {
+      ...state.isBackgroundUpdating,
+      [type]: !errorType && Boolean(response.needBackgroundUpdate),
+    },
+  }
+
+  if (listError) {
+    const showCachedPage = page === 1 && !state.versions[type].length && response.versions.length > 0
+    return {
+      ...status,
+      versions: showCachedPage ? { ...state.versions, [type]: response.versions } : state.versions,
+      pagination: {
+        ...state.pagination,
+        [type]: showCachedPage
+          ? { page, hasMore: response.hasMore, totalCached: response.totalCached, loading: false }
+          : { ...state.pagination[type], loading: false },
+      },
+    }
+  }
+
+  return {
+    ...status,
+    versions: {
+      ...state.versions,
+      [type]: [...state.versions[type].slice(0, (page - 1) * PAGE_SIZE), ...response.versions],
+    },
+    pagination: {
+      ...state.pagination,
+      [type]: {
+        page,
+        hasMore: response.hasMore,
+        loading: false,
+        totalCached: response.totalCached ?? (page > 1 ? state.pagination[type].totalCached : undefined),
+      },
+    },
+    cache: { ...state.cache, [type]: page === 1 ? Date.now() : state.cache[type] },
+  }
+}
 
 // 初始进度状态
 const initialProgress: SwitchProgress = {
@@ -102,8 +158,7 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
   branches: null,
   loading: false,
   error: null,
-  initialized: false,
-  gitOwnershipError: false,
+  listErrors: { stable: null, dev: null },
   isFixing: false,
   isBackgroundUpdating: {
     stable: false,
@@ -115,20 +170,12 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
     dev: { page: 1, hasMore: true, loading: false },
   },
   
-  cache: {
-    timestamp: 0,
-    duration: CACHE_DURATION,
-  },
+  cache: { stable: 0, dev: 0 },
   
   // 版本切换卡片状态
   showSwitchCard: false,
   switchProgress: initialProgress,
   switchingVersion: null,
-  
-  // 设置所有权错误状态
-  setGitOwnershipError: (error: boolean) => {
-    set({ gitOwnershipError: error })
-  },
   
   // 修复所有权问题
   fixGitOwnership: async () => {
@@ -138,16 +185,8 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
       const result = await versionApi.fixGitOwnership()
       
       if (result.success) {
-        set({ gitOwnershipError: false })
         toast.success('Git 权限问题已修复')
-        
-        // 重新获取版本信息
-        await Promise.all([
-          get().fetchVersions('stable', 1),
-          get().fetchVersions('dev', 1),
-          get().fetchCurrentVersion(),
-          get().fetchRemoteInfo(),
-        ])
+        await get().refreshVersions()
       } else {
         toast.error(result.message || '修复失败')
       }
@@ -160,234 +199,54 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
   },
   
   // 获取版本列表
-  fetchVersions: async (type: 'stable' | 'dev', page = 1, forceRefresh = false) => {
+  fetchVersions: async (type, page = 1, forceRefresh = false) => {
     const state = get()
-    
-    // 检查内存缓存（5分钟内不重复请求），强制刷新时跳过
-    const now = Date.now()
-    if (
-      !forceRefresh &&
-      page === 1 &&
-      state.versions[type].length > 0 &&
-      now - state.cache.timestamp < state.cache.duration
-    ) {
-      console.log(`[useVersionStore] 使用内存缓存的 ${type} 版本列表`)
+    if (!forceRefresh && (
+      state.pagination[type].loading ||
+      (page === 1 && state.versions[type].length > 0 && Date.now() - state.cache[type] < CACHE_DURATION)
+    )) {
       return
     }
-    
-    // 不设置全局 loading，改为局部状态
-    set({ error: null })
-    
+
+    const request = ++versionRequests[type]
+    set((state) => ({
+      listErrors: { ...state.listErrors, [type]: null },
+      pagination: { ...state.pagination, [type]: { ...state.pagination[type], loading: true } },
+      isBackgroundUpdating: { ...state.isBackgroundUpdating, [type]: false },
+    }))
+
+    let response: VersionListResponse
     try {
-      const pageSize = 35 // 默认每页35个
-      // 获取当前分支（仅对开发版有效）
-      const branch = type === 'dev' && state.branches ? state.branches.currentBranch : undefined
-      const response = await versionApi.getVersions({ type, page, pageSize, branch, forceRefresh })
-      
-      // 如果是从缓存返回且需要后台更新，先渲染缓存数据
-      if (response.fromCache && response.needBackgroundUpdate) {
-        console.log(`[useVersionStore] ${type} 缓存已过期，先渲染缓存数据，等待后台更新`)
-        set((state) => ({
-          versions: {
-            ...state.versions,
-            [type]: page === 1 ? response.versions : [...state.versions[type], ...response.versions],
-          },
-          pagination: {
-            ...state.pagination,
-            [type]: {
-              page,
-              hasMore: response.hasMore,
-              loading: false,
-            },
-          },
-          loading: false,
-          error: null,
-          gitOwnershipError: false,
-          isBackgroundUpdating: {
-            ...state.isBackgroundUpdating,
-            [type]: true,
-          },
-        }))
-        return
-      }
-      
-      // 检查是否有错误类型
-      if (response.errorType) {
-        // 根据错误类型设置不同的状态
-        switch (response.errorType) {
-          case 'no_environment':
-            set({
-              versions: {
-                ...get().versions,
-                [type]: [],
-              },
-              pagination: {
-                ...get().pagination,
-                [type]: {
-                  page: 1,
-                  hasMore: false,
-                  loading: false,
-                },
-              },
-              loading: false,
-              error: null,
-              gitOwnershipError: false,
-            })
-            return
-          
-          case 'ownership':
-            // Git 权限问题
-            set({ 
-              gitOwnershipError: true,
-              loading: false,
-              error: response.error || 'Git 权限问题',
-            })
-            break
-            
-          case 'no_tags':
-            // 没有标签（稳定版）
-            set({
-              versions: {
-                ...get().versions,
-                [type]: [],
-              },
-              pagination: {
-                ...get().pagination,
-                [type]: {
-                  page: 1,
-                  hasMore: false,
-                  loading: false,
-                },
-              },
-              loading: false,
-              error: '仓库中没有任何标签（稳定版本）。稳定版本需要通过 Git 标签来标记。',
-              gitOwnershipError: false,
-            })
-            break
-            
-          case 'no_commits':
-            // 没有提交（开发版）
-            set({
-              versions: {
-                ...get().versions,
-                [type]: [],
-              },
-              pagination: {
-                ...get().pagination,
-                [type]: {
-                  page: 1,
-                  hasMore: false,
-                  loading: false,
-                },
-              },
-              loading: false,
-              error: response.error || '分支中没有任何提交',
-              gitOwnershipError: false,
-            })
-            break
-            
-          case 'branch_not_found':
-            // 远程分支不存在
-            set({
-              versions: {
-                ...get().versions,
-                [type]: [],
-              },
-              pagination: {
-                ...get().pagination,
-                [type]: {
-                  page: 1,
-                  hasMore: false,
-                  loading: false,
-                },
-              },
-              loading: false,
-              error: response.error || '远程分支不存在。请检查分支名称或拉取最新的远程更新。',
-              gitOwnershipError: false,
-            })
-            break
-            
-          case 'network':
-            // 网络错误
-            set({
-              versions: {
-                ...get().versions,
-                [type]: page === 1 ? [] : get().versions[type],
-              },
-              pagination: {
-                ...get().pagination,
-                [type]: {
-                  page,
-                  hasMore: false,
-                  loading: false,
-                },
-              },
-              loading: false,
-              error: '网络连接失败。请检查网络连接或远程仓库地址。',
-              gitOwnershipError: false,
-            })
-            break
-            
-          default:
-            // 未知错误
-            set({
-              versions: {
-                ...get().versions,
-                [type]: page === 1 ? [] : get().versions[type],
-              },
-              pagination: {
-                ...get().pagination,
-                [type]: {
-                  page,
-                  hasMore: false,
-                  loading: false,
-                },
-              },
-              loading: false,
-              error: response.error || '获取版本列表失败',
-              gitOwnershipError: false,
-            })
-        }
-        return
-      }
-      
-      // 成功获取版本列表
-      set((state) => ({
-        versions: {
-          ...state.versions,
-          [type]: page === 1 ? response.versions : [...state.versions[type], ...response.versions],
-        },
-        pagination: {
-          ...state.pagination,
-          [type]: {
-            page,
-            hasMore: response.hasMore,
-            loading: false,
-            totalCached: response.totalCached,
-          },
-        },
-        loading: false,
-        error: null,
-        gitOwnershipError: false,
-        isBackgroundUpdating: {
-          ...state.isBackgroundUpdating,
-          [type]: false,
-        },
-        cache: {
-          ...state.cache,
-          timestamp: page === 1 ? now : state.cache.timestamp,
-        },
-      }))
-    } catch (error) {
-      console.error(`[useVersionStore] 获取 ${type} 版本列表失败:`, error)
-      set({ 
-        loading: false, 
-        error: '获取版本列表失败',
-        gitOwnershipError: false,
+      const branches = type === 'dev' && page === 1 ? await get().fetchBranches() : get().branches
+      if (request !== versionRequests[type]) return
+
+      response = await versionApi.getVersions({
+        type,
+        page,
+        pageSize: PAGE_SIZE,
+        branch: type === 'dev' ? branches?.currentBranch || undefined : undefined,
+        forceRefresh,
       })
+    } catch (error) {
+      response = {
+        versions: [],
+        hasMore: false,
+        errorType: 'unknown',
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+
+    if (request === versionRequests[type]) {
+      set((state) => applyListResponse(state, type, page, response))
     }
   },
-  
+
+  applyBackgroundUpdate: ({ versionType, page, ...response }) => {
+    if (get().isBackgroundUpdating[versionType]) {
+      set((state) => applyListResponse(state, versionType, page, response))
+    }
+  },
+
   // 获取当前版本
   fetchCurrentVersion: async () => {
     try {
@@ -410,14 +269,17 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
   
   // 获取分支列表
   fetchBranches: async () => {
+    const request = ++branchRequest
     try {
       const branches = await versionApi.getBranches()
-      set({ branches })
+      if (request === branchRequest) set({ branches })
+      return branches
     } catch (error) {
       console.error('[useVersionStore] 获取分支列表失败:', error)
+      return null
     }
   },
-  
+
   // 切换版本（打开卡片）
   switchVersion: async (version: VersionInfo) => {
     // 打开切换卡片
@@ -485,7 +347,9 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
       })
       
       const switchResult = await versionApi.switchVersion({
-        versionId: switchingVersion.id,
+        versionId: switchingVersion.type === 'stable'
+          ? switchingVersion.fullHash || switchingVersion.id
+          : switchingVersion.id,
         type: switchingVersion.type,
         force,
       })
@@ -603,7 +467,7 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
           
           if (originalCommit) {
             console.log('[useVersionStore] 回退到原始版本:', originalCommit)
-            const rollbackResult = await versionApi.rollbackVersion(originalCommit)
+            const rollbackResult = await versionApi.rollbackVersion(originalCommit, switchingVersion.type)
             
             if (rollbackResult.success) {
               console.log('[useVersionStore] 回退成功')
@@ -762,7 +626,7 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
       if (originalCommit) {
         console.log('[useVersionStore] 异常情况，尝试回退到:', originalCommit)
         try {
-          const rollbackResult = await versionApi.rollbackVersion(originalCommit)
+          const rollbackResult = await versionApi.rollbackVersion(originalCommit, switchingVersion.type)
           if (rollbackResult.success) {
             console.log('[useVersionStore] 回退成功')
             set({
@@ -807,12 +671,7 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
       
       toast.success('分支切换成功')
       
-      // 刷新数据
-      await Promise.all([
-        get().fetchCurrentVersion(),
-        get().fetchBranches(),
-        get().refreshVersions(),
-      ])
+      await get().refreshVersions()
       
       // 刷新环境信息（更新工作台引导页面的版本信息）
       useEnvStore.getState().fetchEnvironments(true)
@@ -837,10 +696,6 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
         return
       }
       
-      // 更新远端信息
-      await get().fetchRemoteInfo()
-      
-      // 刷新版本列表
       await get().refreshVersions()
       
       set({ loading: false })
@@ -850,24 +705,24 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
     }
   },
   
-  // 刷新版本列表（强制刷新，忽略缓存）
-  refreshVersions: async () => {
-    set({
-      cache: {
-        timestamp: 0,
-        duration: CACHE_DURATION,
-      },
-    })
-    
-    await Promise.all([
-      get().fetchCurrentVersion(),
-      get().fetchRemoteInfo(),
-      get().fetchBranches(),
-      get().fetchVersions('stable', 1, true),
-      get().fetchVersions('dev', 1, true),
-    ])
+  // 刷新当前标签页。远端或分支变更时，在后台同时刷新开发版。
+  refreshVersions: async (type) => {
+    void get().fetchCurrentVersion()
+    void get().fetchRemoteInfo()
+    if (type === 'dev') {
+      await get().fetchVersions('dev', 1, true)
+      return
+    }
+
+    if (type === 'stable') {
+      void get().fetchBranches()
+    } else {
+      void get().fetchVersions('dev', 1, true)
+    }
+    await get().fetchVersions('stable', 1, true)
   },
-  
+
+
   // 加载更多
   loadMore: async (type: 'stable' | 'dev') => {
     const state = get()
@@ -883,6 +738,9 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
   
   // 重置状态
   reset: () => {
+    versionRequests.stable++
+    versionRequests.dev++
+    branchRequest++
     set({
       versions: {
         stable: [],
@@ -893,15 +751,13 @@ export const useVersionStore = create<VersionStore>((set, get) => ({
       branches: null,
       loading: false,
       error: null,
-      initialized: false,
       pagination: {
         stable: { page: 1, hasMore: true, loading: false },
         dev: { page: 1, hasMore: true, loading: false },
       },
-      cache: {
-        timestamp: 0,
-        duration: CACHE_DURATION,
-      },
+      cache: { stable: 0, dev: 0 },
+      listErrors: { stable: null, dev: null },
+      isBackgroundUpdating: { stable: false, dev: false },
     })
   },
 }))

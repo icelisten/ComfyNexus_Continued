@@ -6,6 +6,7 @@
 import json
 from typing import Dict, List, Optional
 from pathlib import Path
+from threading import Lock
 
 from ...utils.logger import app_logger as logger
 
@@ -27,7 +28,7 @@ class VersionController:
         self._process_manager = None
         self._environment_manager = environment_manager
         self._comfyui_process = comfyui_process
-        self._callback_registered = False
+        self._git_manager_lock = Lock()
     
     def set_window(self, window):
         """设置窗口引用"""
@@ -79,18 +80,16 @@ class VersionController:
             comfyui_path = general.get("comfyuiPath", "")
             python_path = general.get("pythonPath", "")
             
-            if self._git_manager is None:
-                if comfyui_path:
+            with self._git_manager_lock:
+                if comfyui_path and (
+                    self._git_manager is None or self._git_manager.repo_path != Path(comfyui_path)
+                ):
                     from backend.src.core.git_manager import GitManager
-                    self._git_manager = GitManager(comfyui_path)
-                    self._register_background_update_callback()
-            else:
-                if comfyui_path and str(self._git_manager.repo_path) != comfyui_path:
-                    from backend.src.core.git_manager import GitManager
-                    self._git_manager = GitManager(comfyui_path)
-                    self._register_background_update_callback()
-                    logger.info(f"[VersionController] Git 管理器已更新到新环境: {comfyui_path}")
-            
+                    manager = GitManager(comfyui_path)
+                    self._register_background_update_callback(manager)
+                    self._git_manager = manager
+                    logger.debug(f"[VersionController] Git 管理器已初始化: {comfyui_path}")
+
             if self._dependency_manager is None:
                 if comfyui_path and python_path:
                     from backend.src.core.dependency_manager import DependencyManager
@@ -110,18 +109,16 @@ class VersionController:
                 self._environment_manager
             )
     
-    def _register_background_update_callback(self):
-        """注册后台更新回调"""
-        if self._callback_registered or not self._git_manager:
-            return
-        
+    def _register_background_update_callback(self, manager):
+        """Only publish events from the Git manager for the current environment."""
         def on_version_list_updated(version_type: str, page: int, data: Dict):
-            self._notify_version_updated(version_type, page, data)
-        
-        self._git_manager.set_background_update_callback('version_list_updated', on_version_list_updated)
-        self._callback_registered = True
-        logger.debug("[VersionController] 已注册后台更新回调")
-    
+            if self._git_manager is manager:
+                self._notify_version_updated(
+                    version_type, page, {**data, "repo_path": str(manager.repo_path)}
+                )
+
+        manager.set_background_update_callback('version_list_updated', on_version_list_updated)
+
     def _notify_version_updated(self, version_type: str, page: int, data: Dict):
         """
         通知前端版本列表已更新
@@ -139,7 +136,13 @@ class VersionController:
                 "versionType": version_type,
                 "page": page,
                 "versions": data.get("versions", []),
-                "hasMore": data.get("has_more", False)
+                "hasMore": data.get("has_more", False),
+                "errorType": data.get("error_type"),
+                "error": data.get("error"),
+                "fromCache": data.get("fromCache", False),
+                "totalCached": data.get("totalCached", 0),
+                "branch": data.get("branch"),
+                "repoPath": data.get("repo_path")
             }
             
             event_json = json.dumps(event_data, ensure_ascii=False)
@@ -167,7 +170,8 @@ class VersionController:
         try:
             self._init_managers()
             
-            if not self._git_manager:
+            manager = self._git_manager
+            if manager is None:
                 return {
                     "success": False,
                     "errorType": "no_environment",
@@ -180,7 +184,7 @@ class VersionController:
                     "needBackgroundUpdate": False
                 }
             
-            result = self._git_manager.get_versions(version_type, page, page_size, branch, force_refresh)
+            result = manager.get_versions(version_type, page, page_size, branch, force_refresh)
             
             if "error_type" in result:
                 return {
@@ -189,7 +193,7 @@ class VersionController:
                     "hasMore": result.get("has_more", False),
                     "errorType": result.get("error_type"),
                     "error": result.get("error"),
-                    "repoPath": result.get("repo_path", ""),
+                    "repoPath": result.get("repo_path") or str(manager.repo_path),
                     "branch": result.get("branch", ""),
                     "fromCache": result.get("fromCache", False),
                     "cacheAge": result.get("cacheAge", 0),
@@ -207,6 +211,8 @@ class VersionController:
                 "cacheAge": result.get("cacheAge", 0),
                 "isUpdating": result.get("isUpdating", False),
                 "lastFetchTime": result.get("lastFetchTime", ""),
+                "repoPath": result.get("repo_path") or str(manager.repo_path),
+                "branch": result.get("branch"),
                 "totalCached": result.get("totalCached", 0),
                 "newItemsCount": result.get("newTagsCount", result.get("newCommitsCount", 0)),
                 "needBackgroundUpdate": result.get("needBackgroundUpdate", False)
@@ -319,7 +325,7 @@ class VersionController:
                 logger.warning(f"[VersionController] 无法获取当前版本，回退功能将不可用")
             
             logger.info(f"[VersionController] 步骤 1: 执行 Git 切换")
-            switch_result = self._git_manager.switch_version(version_id, force=force)
+            switch_result = self._git_manager.switch_version(version_id, force=force, version_type=version_type)
             
             if not switch_result.get("success"):
                 logger.error(f"[VersionController] Git 切换失败: {switch_result.get('message')}")
@@ -355,7 +361,7 @@ class VersionController:
             
             if original_commit:
                 logger.warning(f"[VersionController] 尝试回退到原始版本: {original_commit[:8]}")
-                rollback_result = self._git_manager.rollback_to_commit(original_commit)
+                rollback_result = self._git_manager.rollback_to_commit(original_commit, version_type=version_type)
                 if rollback_result.get("success"):
                     logger.info(f"[VersionController] 回退成功")
                 else:
@@ -367,7 +373,7 @@ class VersionController:
                 "message": f"版本切换失败: {str(e)}"
             }
     
-    def rollback_version(self, commit_hash: str) -> Dict:
+    def rollback_version(self, commit_hash: str, version_type: Optional[str] = None) -> Dict:
         """
         回退到指定版本
         
@@ -387,7 +393,7 @@ class VersionController:
                     "message": "没有可用的环境，请先添加 ComfyUI 环境"
                 }
             
-            rollback_result = self._git_manager.rollback_to_commit(commit_hash)
+            rollback_result = self._git_manager.rollback_to_commit(commit_hash, version_type=version_type)
             
             if not rollback_result.get("success"):
                 logger.error(f"[VersionController] 回退失败: {rollback_result.get('message')}")

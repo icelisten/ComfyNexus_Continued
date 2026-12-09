@@ -18,6 +18,7 @@ from .version_cache import _parse_version
 # 本地维护修改包含远端稳定标签查询和按需拉取。
 
 _STABLE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 class GitManager:
@@ -37,6 +38,7 @@ class GitManager:
         self._version_cache = None
         self._background_update_callbacks: Dict[str, Callable] = {}
         self._background_update_lock = threading.Lock()
+        self._stable_refresh_lock = threading.Lock()
     
     @property
     def repo_path(self) -> Path:
@@ -477,18 +479,24 @@ class GitManager:
                 else:
                     logger.dev(f"[GitManager] 尝试直连 GitHub ({attempt + 1}/{len(mirrors_to_try)})")
                 
-                result = subprocess.run(
-                    cmd,
-                    cwd=str(work_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout or 30,
-                    encoding='utf-8',
-                    errors='replace',
-                    env=env,
-                    creationflags=creation_flags
-                )
-                
+                try:
+                    result = subprocess.run(
+                        cmd,
+                        cwd=str(work_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout or 30,
+                        encoding='utf-8',
+                        errors='replace',
+                        env=env,
+                        creationflags=creation_flags
+                    )
+                except subprocess.TimeoutExpired:
+                    last_error = f"Git 命令执行超时（{timeout or 30} 秒）"
+                    if mirror:
+                        logger.warning(f"[GitManager] 镜像 {mirror} 失败: {last_error}")
+                    continue
+
                 if result.returncode == 0:
                     if attempt > 0:
                         logger.dev(f"[GitManager] 镜像 fallback 成功: {mirror or '直连 GitHub'}")
@@ -513,7 +521,7 @@ class GitManager:
                 
                 if self._fix_ownership_issue():
                     logger.debug(f"[GitManager] 所有权问题修复成功，重试命令...")
-                    return self._run_git_command(args, cwd, retry_on_ownership_error=False)
+                    return self._run_git_command(args, cwd, retry_on_ownership_error=False, timeout=timeout)
                 else:
                     return {
                         "success": False,
@@ -530,11 +538,6 @@ class GitManager:
                 "error": last_error
             }
             
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "error": "Git 命令执行超时"
-            }
         except Exception as e:
             return {
                 "success": False,
@@ -617,8 +620,6 @@ class GitManager:
         
         if force_refresh:
             logger.info(f"[GitManager] 强制全量刷新: {version_type}")
-            if version_type != "stable":
-                cache.clear_cache(self._repo_path_str, version_type)
         
         if version_type == 'stable':
             return self._get_versions_stable_incremental(cache, page, page_size, force_refresh)
@@ -636,7 +637,7 @@ class GitManager:
                 is_peeled = ref.endswith('^{}')
                 tag = ref.removeprefix('refs/tags/').removesuffix('^{}')
                 if (separator and ref.startswith('refs/tags/') and _STABLE_TAG.fullmatch(tag)
-                        and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit)):
+                        and _OBJECT_ID.fullmatch(commit)):
                     target = peeled if is_peeled else refs
                     target[tag] = commit
             for tag, commit in peeled.items():
@@ -662,12 +663,8 @@ class GitManager:
         """
         from .version_cache import STABLE_CACHE_DURATION
         
-        cached_details = {
-            tag: row for tag, row in cache.get_all_cached_tags(self._repo_path_str).items()
-            if _STABLE_TAG.fullmatch(tag)
-        }
         if not force_refresh:
-            
+            cached_details = self._cached_stable_tags(cache)
             if cached_details:
                 cache_age = cache.get_cache_age(self._repo_path_str, "stable")
                 is_expired = cache_age > STABLE_CACHE_DURATION.total_seconds()
@@ -705,13 +702,31 @@ class GitManager:
                     "needBackgroundUpdate": True
                 }
         
+        with self._stable_refresh_lock:
+            return self._refresh_stable_versions(cache, page, page_size, force_refresh)
+
+    def _cached_stable_tags(self, cache) -> Dict:
+        return {
+            tag: row for tag, row in cache.get_all_cached_tags(self._repo_path_str).items()
+            if _STABLE_TAG.fullmatch(tag)
+        }
+
+    def _refresh_stable_versions(self, cache, page: int, page_size: int, force_refresh: bool) -> Dict:
         try:
+            cached_details = self._cached_stable_tags(cache)
             remote = self._get_remote_stable_tags()
             local = self._run_git_command(['tag', '-l', '--sort=-version:refname'])
             if not local["success"]:
-                raise RuntimeError(local["error"])
+                error = local.get("error", "")
+                if self._is_ownership_error(error):
+                    raise RuntimeError(error)
+                logger.warning(f"[GitManager] 读取本地稳定标签失败: {error}")
 
-            local_tags = {tag for tag in local["output"].splitlines() if _STABLE_TAG.fullmatch(tag)}
+            local_tags = {
+                tag for tag in local.get("output", "").splitlines() if _STABLE_TAG.fullmatch(tag)
+            }
+            if not local["success"]:
+                local_tags.update(tag for tag, row in cached_details.items() if not row.get("remoteOnly"))
             remote_tags = remote["tags"]
             if not remote["success"]:
                 logger.warning(f"[GitManager] 查询远端稳定标签失败，保留缓存: {remote.get('error', '')}")
@@ -757,32 +772,30 @@ class GitManager:
                 except Exception as e:
                     logger.warning(f"[GitManager] 获取 Release Notes 失败: {e}")
 
-            if remote["success"]:
-                if new_details:
-                    cache.set_tag_details(self._repo_path_str, new_details, list(new_details))
-                else:
-                    cache.touch_cache_timestamp(self._repo_path_str, "stable")
-                if force_refresh:
-                    cache.set_last_full_refresh(self._repo_path_str, "stable")
-
             details = {**cached_details, **new_details}
             if remote["success"]:
                 details = {tag: row for tag, row in details.items() if tag in all_tags}
+                cache.replace_stable_tag_details(self._repo_path_str, details, full_refresh=force_refresh)
             sorted_tags = sorted(details, key=_parse_version, reverse=True)
             start_idx = (page - 1) * page_size
             end_idx = start_idx + page_size
 
-            if not sorted_tags:
-                error = remote.get("error") or "仓库中没有任何标签（稳定版本）"
-                return {
-                    "versions": [],
-                    "has_more": False,
-                    "error_type": "unknown" if not remote["success"] else "no_tags",
-                    "error": error,
+            failure = {}
+            if not remote["success"]:
+                failure = {
+                    "error_type": "fetch_failed",
+                    "error": remote.get("error") or "无法获取远端稳定标签",
+                    "repo_path": str(self.repo_path),
+                }
+            elif not sorted_tags:
+                failure = {
+                    "error_type": "no_tags",
+                    "error": "仓库中没有任何标签（稳定版本）",
                     "repo_path": str(self.repo_path),
                 }
 
             return {
+                **failure,
                 "versions": [details[tag] for tag in sorted_tags[start_idx:end_idx]],
                 "has_more": end_idx < len(sorted_tags),
                 "fromCache": not remote["success"],
@@ -839,275 +852,119 @@ class GitManager:
         thread = threading.Thread(target=_update_task, daemon=True)
         thread.start()
     
-    def _get_versions_dev_incremental(self, cache, page: int, page_size: int, branch: str, force_refresh: bool) -> Dict:
-        """
-        增量获取 dev 版本列表
-        
-        优先返回缓存数据，后台检测更新
-        
-        Args:
-            cache: 缓存实例
-            page: 页码
-            page_size: 每页数量
-            branch: 分支名称
-            force_refresh: 是否强制刷新
-            
-        Returns:
-            dict: 版本列表
-        """
+    def _get_versions_dev_incremental(self, cache, page: int, page_size: int,
+                                      branch: Optional[str], force_refresh: bool) -> Dict:
         from .version_cache import DEV_CACHE_DURATION
-        
-        if branch is None:
-            branch_result = self._run_git_command(['rev-parse', '--abbrev-ref', 'HEAD'])
-            current_branch = branch_result["output"] if branch_result["success"] else "master"
-        else:
-            current_branch = branch
-        
-        if not force_refresh:
-            cached_commits, cached_latest = cache.get_cached_commits(self._repo_path_str, current_branch)
-            
-            if cached_commits:
-                cache_age = cache.get_cache_age(self._repo_path_str, "dev")
-                is_expired = cache_age > DEV_CACHE_DURATION.total_seconds()
-                
-                start_idx = (page - 1) * page_size
-                end_idx = start_idx + page_size
-                page_commits = cached_commits[start_idx:end_idx]
-                
-                if not is_expired:
-                    logger.debug(f"[GitManager] dev 缓存未过期，直接返回缓存数据: {len(cached_commits)} 个提交")
-                    return {
-                        "versions": page_commits,
-                        "has_more": end_idx < len(cached_commits),
-                        "fromCache": True,
-                        "cacheAge": cache_age,
-                        "isUpdating": False,
-                        "branch": current_branch,
-                        "totalCached": len(cached_commits),
-                        "newCommitsCount": 0,
-                        "needBackgroundUpdate": False
-                    }
-                
-                logger.debug(f"[GitManager] dev 缓存已过期，先返回缓存数据，触发后台更新")
-                self._trigger_background_dev_update(cache, page, page_size, current_branch)
-                
-                return {
-                    "versions": page_commits,
-                    "has_more": end_idx < len(cached_commits),
-                    "fromCache": True,
-                    "cacheAge": cache_age,
-                    "isUpdating": True,
-                    "branch": current_branch,
-                    "totalCached": len(cached_commits),
-                    "newCommitsCount": 0,
-                    "needBackgroundUpdate": True
-                }
-        
+
+        if not branch or branch == "HEAD":
+            local = self._run_git_command(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+            if local["success"]:
+                branch = local["output"]
+            else:
+                remote = self._run_git_command(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
+                branch = remote["output"].removeprefix('refs/remotes/origin/') if remote["success"] else None
+
+        commits, _ = cache.get_cached_commits(self._repo_path_str, branch) if branch else ([], None)
+        if not force_refresh and commits:
+            result = self._dev_version_page(cache, branch, commits, page, page_size, from_cache=True)
+            if result["cacheAge"] > DEV_CACHE_DURATION.total_seconds():
+                result.update(isUpdating=True, needBackgroundUpdate=True)
+                self._trigger_background_dev_update(cache, page, page_size, branch)
+            return result
+
+        return self._refresh_dev_versions(cache, page, page_size, branch, force_refresh)
+
+    def _dev_version_page(self, cache, branch: Optional[str], commits: List[Dict],
+                          page: int, page_size: int, from_cache: bool, new_count: int = 0) -> Dict:
+        start = (page - 1) * page_size
+        end = start + page_size
+        return {
+            "versions": commits[start:end],
+            "has_more": end < len(commits),
+            "fromCache": from_cache,
+            "cacheAge": cache.get_cache_age(self._repo_path_str, "dev"),
+            "isUpdating": False,
+            "branch": branch,
+            "repo_path": self._repo_path_str,
+            "totalCached": len(commits),
+            "newCommitsCount": new_count,
+            "needBackgroundUpdate": False,
+        }
+
+    def _refresh_dev_versions(self, cache, page: int, page_size: int,
+                              branch: Optional[str], force_refresh: bool = False) -> Dict:
+        def failure(message: str, error_type: str = "fetch_failed") -> Dict:
+            cached, _ = cache.get_cached_commits(self._repo_path_str, branch) if branch else ([], None)
+            logger.warning(f"[GitManager] {message}")
+            return {
+                **self._dev_version_page(cache, branch, cached, page, page_size, from_cache=bool(cached)),
+                "error_type": "ownership" if self._is_ownership_error(message) else error_type,
+                "error": message,
+            }
+
         try:
-            fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
-            if not fetch_result["success"]:
-                error_msg = fetch_result.get('error', '')
-                if self._is_ownership_error(error_msg):
-                    return {
-                        "versions": [],
-                        "has_more": False,
-                        "error_type": "ownership",
-                        "error": error_msg,
-                        "repo_path": str(self.repo_path) if self.repo_path else ""
-                    }
-            
-            latest_commit_result = self._run_git_command([
-                'rev-parse', f'origin/{current_branch}'
+            fetched = self._run_git_command(['fetch', 'origin', '--prune', '--no-tags'])
+            if not fetched["success"]:
+                return failure("开发版拉取失败：" + (fetched.get("error") or "Git 未返回错误详情"))
+
+            if not branch:
+                default = self._run_git_command(['ls-remote', '--symref', 'origin', 'HEAD'])
+                if not default["success"]:
+                    return failure("查询远端默认分支失败：" + (default.get("error") or "Git 未返回错误详情"))
+                for line in default["output"].splitlines():
+                    ref, _, name = line.partition('\t')
+                    if name == 'HEAD' and ref.startswith('ref: refs/heads/'):
+                        branch = ref.removeprefix('ref: refs/heads/')
+                        break
+                if not branch:
+                    return failure("远端未声明默认分支", "branch_not_found")
+
+            ref = f'refs/remotes/origin/{branch}'
+            latest = self._run_git_command(['rev-parse', '--verify', f'{ref}^{{commit}}'])
+            if not latest["success"]:
+                return failure(f"无法读取远端分支 {branch}：{latest.get('error', '')}", "branch_not_found")
+
+            head = latest["output"]
+            cached, cached_head = cache.get_cached_commits(self._repo_path_str, branch)
+            if not force_refresh and cached and head == cached_head:
+                cache.touch_cache_timestamp(self._repo_path_str, "dev")
+                return self._dev_version_page(cache, branch, cached, page, page_size, from_cache=True)
+
+            # A fresh snapshot also handles branches that were rebased or force-pushed.
+            history = self._run_git_command([
+                'log', '--max-count=500', '--pretty=format:%H|%h|%ai|%an|%s', head
             ])
-            
-            if not latest_commit_result["success"]:
-                error_msg = latest_commit_result.get("error", "")
-                if "unknown revision" in error_msg.lower():
-                    return {
-                        "versions": [],
-                        "has_more": False,
-                        "error_type": "branch_not_found",
-                        "error": f"远程分支 'origin/{current_branch}' 不存在",
-                        "branch": current_branch,
-                        "repo_path": str(self.repo_path) if self.repo_path else ""
-                    }
-                raise Exception(error_msg)
-            
-            latest_commit = latest_commit_result["output"]
-            
-            cached_commits, cached_latest = cache.get_cached_commits(self._repo_path_str, current_branch)
-            
-            new_commits = []
-            if force_refresh or not cached_latest:
-                result = self._run_git_command([
-                    'log',
-                    f'origin/{current_branch}',
-                    f'--max-count={500}',
-                    '--pretty=format:%H|%h|%ai|%an|%s'
-                ])
-                
-                if result["success"] and result["output"]:
-                    new_commits = self._parse_commit_log(result["output"])
-            elif latest_commit != cached_latest:
-                logger.info(f"[GitManager] 发现新提交，开始增量获取")
-                
-                result = self._run_git_command([
-                    'log',
-                    f'origin/{current_branch}',
-                    f'^{cached_latest}',
-                    '--pretty=format:%H|%h|%ai|%an|%s'
-                ])
-                
-                if result["success"] and result["output"]:
-                    new_commits = self._parse_commit_log(result["output"])
-            
-            if new_commits:
-                cache.set_commit_details(
-                    self._repo_path_str,
-                    current_branch,
-                    new_commits,
-                    latest_commit
-                )
-                
-                if force_refresh:
-                    cache.set_last_full_refresh(self._repo_path_str, "dev")
-            
-            cached_commits, _ = cache.get_cached_commits(self._repo_path_str, current_branch)
-            
-            start_idx = (page - 1) * page_size
-            end_idx = start_idx + page_size
-            page_commits = cached_commits[start_idx:end_idx]
-            
-            return {
-                "versions": page_commits,
-                "has_more": end_idx < len(cached_commits),
-                "fromCache": len(new_commits) == 0,
-                "cacheAge": cache.get_cache_age(self._repo_path_str, "dev"),
-                "isUpdating": False,
-                "branch": current_branch,
-                "totalCached": len(cached_commits),
-                "newCommitsCount": len(new_commits),
-                "needBackgroundUpdate": False
-            }
-            
+            if not history["success"]:
+                return failure(f"读取开发版提交失败：{history.get('error', '')}")
+
+            commits = self._parse_commit_log(history["output"])
+            if not commits:
+                return failure("读取开发版提交失败：Git 未返回可解析的提交")
+
+            if cache.set_commit_details(self._repo_path_str, branch, commits, head, replace=True) and force_refresh:
+                cache.set_last_full_refresh(self._repo_path_str, "dev")
+
+            known = {entry.get("fullHash") or entry.get("id") for entry in cached}
+            new_count = sum(entry["fullHash"] not in known for entry in commits)
+            return self._dev_version_page(cache, branch, commits, page, page_size,
+                                          from_cache=False, new_count=new_count)
         except Exception as e:
-            error_msg = str(e)
-            logger.error(f"[GitManager] 获取 dev 版本列表失败: {error_msg}")
-            
-            if self._is_ownership_error(error_msg):
-                return {
-                    "versions": [],
-                    "has_more": False,
-                    "error_type": "ownership",
-                    "error": error_msg,
-                    "repo_path": str(self.repo_path) if self.repo_path else ""
-                }
-            
-            return {
-                "versions": [],
-                "has_more": False,
-                "error_type": "unknown",
-                "error": error_msg,
-                "repo_path": str(self.repo_path) if self.repo_path else ""
-            }
-    
+            return failure(f"获取开发版列表失败：{e}")
+
     def _trigger_background_dev_update(self, cache, page: int, page_size: int, branch: str):
-        """
-        触发后台 dev 版本更新
-        
-        Args:
-            cache: 缓存实例
-            page: 页码
-            page_size: 每页数量
-            branch: 分支名称
-        """
+        """Send an event on success, no change, or failure to finish the pending UI refresh."""
         def _update_task():
-            try:
-                logger.debug(f"[GitManager] 后台更新 dev 版本开始，分支: {branch}")
-                
-                fetch_result = self._run_git_command(['fetch', 'origin', '--prune'])
-                if not fetch_result["success"]:
-                    error_msg = fetch_result.get('error', '')
-                    if self._is_ownership_error(error_msg):
-                        logger.warning(f"[GitManager] 后台更新失败（权限问题）: {error_msg}")
-                        return
-                
-                latest_commit_result = self._run_git_command([
-                    'rev-parse', f'origin/{branch}'
-                ])
-                
-                if not latest_commit_result["success"]:
-                    logger.warning(f"[GitManager] 后台更新失败: 无法获取最新提交")
-                    return
-                
-                latest_commit = latest_commit_result["output"]
-                cached_commits, cached_latest = cache.get_cached_commits(self._repo_path_str, branch)
-                
-                new_commits = []
-                if not cached_latest:
-                    result = self._run_git_command([
-                        'log',
-                        f'origin/{branch}',
-                        f'--max-count={500}',
-                        '--pretty=format:%H|%h|%ai|%an|%s'
-                    ])
-                    
-                    if result["success"] and result["output"]:
-                        new_commits = self._parse_commit_log(result["output"])
-                elif latest_commit != cached_latest:
-                    logger.info(f"[GitManager] 后台更新发现新提交")
-                    
-                    result = self._run_git_command([
-                        'log',
-                        f'origin/{branch}',
-                        f'^{cached_latest}',
-                        '--pretty=format:%H|%h|%ai|%an|%s'
-                    ])
-                    
-                    if result["success"] and result["output"]:
-                        new_commits = self._parse_commit_log(result["output"])
-                
-                if new_commits:
-                    cache.set_commit_details(
-                        self._repo_path_str,
-                        branch,
-                        new_commits,
-                        latest_commit
-                    )
-                    
-                    with self._background_update_lock:
-                        callbacks = self._background_update_callbacks.copy()
-                    
-                    cached_commits, _ = cache.get_cached_commits(self._repo_path_str, branch)
-                    start_idx = (page - 1) * page_size
-                    end_idx = start_idx + page_size
-                    page_commits = cached_commits[start_idx:end_idx]
-                    
-                    update_data = {
-                        "versions": page_commits,
-                        "has_more": end_idx < len(cached_commits),
-                        "totalCached": len(cached_commits),
-                        "newCommitsCount": len(new_commits),
-                        "branch": branch
-                    }
-                    
-                    for callback in callbacks.values():
-                        try:
-                            callback('dev', page, update_data)
-                        except Exception as cb_error:
-                            logger.warning(f"[GitManager] 后台更新回调执行失败: {cb_error}")
-                    
-                    logger.debug(f"[GitManager] 后台更新 dev 版本完成")
-                else:
-                    cache.touch_cache_timestamp(self._repo_path_str, "dev")
-                    logger.debug(f"[GitManager] 后台更新完成，无新提交，已更新时间戳")
-                    
-            except Exception as e:
-                logger.error(f"[GitManager] 后台更新任务异常: {str(e)}")
-        
-        thread = threading.Thread(target=_update_task, daemon=True)
-        thread.start()
-    
+            result = self._refresh_dev_versions(cache, page, page_size, branch)
+            with self._background_update_lock:
+                callbacks = self._background_update_callbacks.copy()
+            for callback in callbacks.values():
+                try:
+                    callback('dev', page, result)
+                except Exception as e:
+                    logger.warning(f"[GitManager] 后台更新回调执行失败: {e}")
+
+        threading.Thread(target=_update_task, daemon=True).start()
+
     def _parse_commit_log(self, log_output: str) -> List[Dict]:
         """
         解析 git log 输出
@@ -1533,18 +1390,52 @@ class GitManager:
             logger.error(f"[GitManager] 获取当前 commit 失败: {str(e)}")
             return None
     
-    def _prepare_stable_target(self, version_id: str) -> Optional[Dict]:
-        """切换远端稳定版前，按标签获取并验证提交。"""
-        details = self._get_version_cache().get_all_cached_tags(self._repo_path_str)
-        for tag, row in details.items():
-            commit = row.get("fullHash", "")
-            if (version_id in (row.get("id"), commit, tag)
-                    and _STABLE_TAG.fullmatch(tag)
-                    and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit)):
-                break
-        else:
-            return None
+    def _prepare_stable_target(self, version_id: str, *, lookup_remote: bool = False) -> Optional[Dict]:
+        """解析所选稳定版，并在需要时下载精确标签。"""
+        candidates = {
+            tag: row["fullHash"]
+            for tag, row in self._cached_stable_tags(self._get_version_cache()).items()
+            if _OBJECT_ID.fullmatch(row.get("fullHash") or "")
+            and version_id in (row.get("id"), row["fullHash"], tag)
+        }
+        if not candidates and lookup_remote:
+            is_tag = bool(_STABLE_TAG.fullmatch(version_id))
+            if not is_tag and not re.fullmatch(r"[0-9a-f]{4,64}", version_id):
+                return {"success": False, "message": "无效的稳定版标识"}
 
+            ref = f"refs/tags/{version_id}" if is_tag else version_id
+            local = self._run_git_command(["rev-parse", "--verify", f"{ref}^{{commit}}"])
+            if local["success"] and _OBJECT_ID.fullmatch(local["output"]):
+                commit = local["output"]
+                if is_tag:
+                    candidates[version_id] = commit
+                else:
+                    tags = self._run_git_command(["tag", "--points-at", commit])
+                    if tags["success"]:
+                        candidates = {
+                            tag: commit for tag in tags["output"].splitlines() if _STABLE_TAG.fullmatch(tag)
+                        }
+            if not candidates:
+                remote = self._get_remote_stable_tags()
+                if not remote["success"]:
+                    return {
+                        "success": False,
+                        "message": f"查询所选稳定版失败: {remote.get('error', '')}",
+                    }
+                candidates = {
+                    tag: commit for tag, commit in remote["tags"].items()
+                    if tag == version_id or (not is_tag and commit.startswith(version_id))
+                }
+                if not candidates:
+                    return {"success": False, "message": "远端未找到所选稳定版，请重新刷新列表"}
+
+        if not candidates:
+            return None
+        if len(set(candidates.values())) != 1:
+            return {"success": False, "message": "所选稳定版标识对应多个提交，请重新刷新列表"}
+
+        tag = max(candidates, key=_parse_version)
+        commit = candidates[tag]
         ref = f"refs/tags/{tag}"
         verify = ['rev-parse', '--verify', f'{ref}^{{commit}}']
         local = self._run_git_command(verify)
@@ -1563,7 +1454,49 @@ class GitManager:
             return {"success": False, "message": f"稳定版 {tag} 的提交与刷新结果不一致，请重新刷新列表"}
         return {"success": True, "commit": commit}
 
-    def switch_version(self, version_id: str, force: bool = False) -> Dict:
+    def _checkout_stable_commit(self, commit: str, *, force: bool = False) -> Dict:
+        """切换已验证的稳定版提交，同时保留当前分支。"""
+        if not _OBJECT_ID.fullmatch(commit):
+            return {"success": False, "message": "无效的稳定版提交标识"}
+
+        closure = self._run_git_command([
+            "rev-list", "--objects", "--no-object-names", "--no-walk", "--missing=print", commit,
+        ])
+        if not closure["success"] or any(line.startswith("?") for line in closure.get("output", "").splitlines()):
+            return {"success": False, "message": "所选稳定版的 Git 对象不完整，无法更新核心文件"}
+
+        tracked_status = ["status", "--porcelain", "--untracked-files=no"]
+        if force:
+            checkout = ["reset", "--hard", commit]
+        else:
+            status = self._run_git_command(tracked_status)
+            if not status["success"]:
+                return {"success": False, "message": f"无法检查工作区: {status.get('error', '')}"}
+            if status["output"]:
+                return {"success": False, "message": "工作区有未提交的修改", "requires_force": True}
+
+            branch = self._run_git_command(["branch", "--show-current"])
+            if not branch["success"]:
+                return {"success": False, "message": f"无法确定当前分支: {branch.get('error', '')}"}
+            branch_options = ["-B", branch["output"]] if branch["output"] else ["--detach"]
+            checkout = ["checkout", "--no-overwrite-ignore", *branch_options, commit]
+
+        result = self._run_git_command(checkout)
+        if not result["success"]:
+            error = result.get("error", "")
+            return {
+                "success": False,
+                "message": f"更新核心文件失败: {error}",
+                "requires_force": not force and "would be overwritten" in error.lower(),
+            }
+
+        head = self._run_git_command(["rev-parse", "--verify", "HEAD"])
+        status = self._run_git_command(tracked_status)
+        if not head["success"] or head.get("output") != commit or not status["success"] or status["output"]:
+            return {"success": False, "message": "切换后的提交或核心文件与目标不一致，请检查工作区"}
+        return {"success": True, "message": "版本切换成功"}
+
+    def switch_version(self, version_id: str, force: bool = False, *, version_type: Optional[str] = None) -> Dict:
         """
         切换版本（保持在当前分支上，避免进入游离状态）
         
@@ -1579,7 +1512,9 @@ class GitManager:
             before_hash = before_result.get('output', 'unknown') if before_result['success'] else 'unknown'
             logger.dev(f"[GitManager] 版本切换开始 | 目标: {version_id} | 当前 HEAD: {before_hash}")
             
-            stable_target = self._prepare_stable_target(version_id)
+            stable_target = None
+            if version_type != "dev":
+                stable_target = self._prepare_stable_target(version_id, lookup_remote=version_type == "stable")
             if stable_target is not None:
                 if not stable_target["success"]:
                     return stable_target
@@ -1600,9 +1535,12 @@ class GitManager:
                                 logger.info("[GitManager] 重试拉取成功")
             
 
-            # 检查是否有 untracked 文件可能冲突
-            # 先尝试切换，如果失败则 stash 后重试
-            if force:
+            # 开发版保留原有切换方式，稳定版使用保留工作文件的检出。
+            if stable_target is not None:
+                result = self._checkout_stable_commit(version_id, force=force)
+                if not result["success"]:
+                    return result
+            elif force:
                 logger.debug(f"[GitManager] 强制切换版本到: {version_id}")
                 # 强制切换：使用 reset --hard（丢弃本地修改）
                 result = self._run_git_command(['reset', '--hard', version_id])
@@ -1724,7 +1662,7 @@ class GitManager:
                 "message": f"版本切换失败: {str(e)}"
             }
     
-    def rollback_to_commit(self, commit_hash: str) -> Dict:
+    def rollback_to_commit(self, commit_hash: str, *, version_type: Optional[str] = None) -> Dict:
         """
         回退到指定 commit（保持在当前分支上，避免进入游离状态）
         
@@ -1736,7 +1674,12 @@ class GitManager:
         """
         try:
             logger.debug(f"[GitManager] 开始回退到 commit: {commit_hash}")
-            
+            if version_type == "stable":
+                result = self._checkout_stable_commit(commit_hash)
+                if result["success"]:
+                    return {"success": True, "message": "回退成功"}
+                return result
+
             # 使用 reset --mixed 回退（保留工作区修改，但取消暂存）
             result = self._run_git_command(['reset', '--mixed', commit_hash])
             

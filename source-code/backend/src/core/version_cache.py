@@ -11,6 +11,7 @@
 
 import json
 import sys
+import tempfile
 import hashlib
 import time
 import re
@@ -671,6 +672,44 @@ class VersionCache:
         
         return success
     
+    def replace_stable_tag_details(
+        self, repo_path: str, tag_details: Dict[str, Dict], *, full_refresh: bool = False
+    ) -> bool:
+        """原子替换稳定标签快照，同时移除远端已删除的缓存条目。"""
+        cache_path = self._get_cache_path(repo_path, "stable")
+        data = self._read_json_file(cache_path) or {}
+        sorted_tags = sorted(tag_details, key=_parse_version, reverse=True)[:MAX_TAG_CACHE_COUNT]
+        now = datetime.now().isoformat()
+        data.update({
+            "version": "2.0",
+            "updated_at": now,
+            "repo_path": repo_path,
+            "tag_details": {tag: tag_details[tag] for tag in sorted_tags},
+            "all_known_tags": sorted_tags,
+            "total_count": len(sorted_tags),
+        })
+        if full_refresh:
+            data["last_full_refresh"] = now
+
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=cache_path.parent, delete=False
+            ) as file:
+                staged = Path(file.name)
+                json.dump(data, file, ensure_ascii=False, indent=2)
+            staged.replace(cache_path)
+            return True
+        except (OSError, TypeError, ValueError) as error:
+            logger.error(f"[VersionCache] 保存稳定标签快照失败: {error}")
+            return False
+        finally:
+            if staged and staged.exists():
+                try:
+                    staged.unlink()
+                except OSError as error:
+                    logger.warning(f"[VersionCache] 清理临时缓存失败: {error}")
+
     def get_cached_commits(self, repo_path: str, branch: str) -> Tuple[List[Dict], Optional[str]]:
         """
         获取已缓存的提交详情
@@ -709,7 +748,8 @@ class VersionCache:
         repo_path: str,
         branch: str,
         commits: List[Dict],
-        latest_commit: str
+        latest_commit: str,
+        replace: bool = False
     ) -> bool:
         """
         设置提交详情缓存（增量更新）
@@ -719,6 +759,7 @@ class VersionCache:
             branch: 分支名称
             commits: 提交列表（按时间倒序）
             latest_commit: 最新提交 hash
+            replace: 是否替换这个分支的缓存快照
             
         Returns:
             是否成功
@@ -741,7 +782,7 @@ class VersionCache:
         if "branches" not in cache_data:
             cache_data["branches"] = {}
         
-        if branch not in cache_data["branches"]:
+        if replace or branch not in cache_data["branches"]:
             cache_data["branches"][branch] = {
                 "commit_order": [],
                 "commit_details": {},

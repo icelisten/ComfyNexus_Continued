@@ -83,7 +83,7 @@ export async function getVersions(params: {
     return {
       versions: response.versions || [],
       hasMore: response.hasMore || false,
-      errorType: response.errorType as VersionListResponse['errorType'],
+      errorType: (response.errorType as VersionListResponse['errorType']) || 'unknown',
       error: response.error,
       repoPath: response.repoPath,
       branch: response.branch,
@@ -96,6 +96,8 @@ export async function getVersions(params: {
     return {
       versions: [],
       hasMore: false,
+      errorType: 'unknown',
+      error: error instanceof Error ? error.message : String(error),
     }
   }
 }
@@ -163,13 +165,13 @@ export async function switchVersion(params: SwitchVersionParams): Promise<Switch
 /**
  * 回退到指定版本
  */
-export async function rollbackVersion(commitHash: string): Promise<{ success: boolean; message: string }> {
+export async function rollbackVersion(commitHash: string, versionType?: VersionInfo['type']): Promise<{ success: boolean; message: string }> {
   if (isDevelopment()) {
     return { success: true, message: '回退成功（Mock）' }
   }
 
   try {
-    const response = await window.pywebview.api.rollback_version(commitHash)
+    const response = await window.pywebview.api.rollback_version(commitHash, versionType)
     
     return {
       success: response.success,

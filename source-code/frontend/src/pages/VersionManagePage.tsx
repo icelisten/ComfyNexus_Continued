@@ -34,7 +34,6 @@ import { VersionInfo } from '@/types/version'
 function VersionManagePageContent() {
   const { t } = useTranslation()
   const [activeTab, setActiveTab] = useState<TabType>('stable')
-  const [isRefreshing, setIsRefreshing] = useState(false)
   const [showDevWarning, setShowDevWarning] = useState(false)
   const [selectedVersion, setSelectedVersion] = useState<VersionInfo | null>(null)
   const [panelOpen, setPanelOpen] = useState(false)
@@ -44,13 +43,13 @@ function VersionManagePageContent() {
     currentVersion,
     loading,
     error,
-    initialized,
-    gitOwnershipError,
+    listErrors,
     isFixing,
     fetchVersions,
     fetchCurrentVersion,
     fetchRemoteInfo,
-    fetchBranches,
+    applyBackgroundUpdate,
+    reset,
     refreshVersions,
     fixGitOwnership,
     switchVersion,
@@ -75,53 +74,29 @@ function VersionManagePageContent() {
   // 监听后台更新事件
   useEffect(() => {
     const handleVersionListUpdated = (event: Event) => {
-      const customEvent = event as CustomEvent
-      const { versionType, page, versions: updatedVersions, hasMore } = customEvent.detail
-      
-      useVersionStore.setState((state) => ({
-        versions: {
-          ...state.versions,
-          [versionType]: updatedVersions,
-        },
-        pagination: {
-          ...state.pagination,
-          [versionType]: { page, hasMore, loading: false },
-        },
-        isBackgroundUpdating: {
-          ...state.isBackgroundUpdating,
-          [versionType]: false,
-        },
-      }))
+      const { detail } = event as CustomEvent<Parameters<typeof applyBackgroundUpdate>[0]>
+      applyBackgroundUpdate(detail)
     }
-    
+
     window.addEventListener('versionListUpdated', handleVersionListUpdated)
     return () => window.removeEventListener('versionListUpdated', handleVersionListUpdated)
-  }, [])
+  }, [applyBackgroundUpdate])
 
   useEffect(() => {
-    const initData = async () => {
-      await Promise.all([
-        fetchCurrentVersion(),
-        fetchRemoteInfo(),
-        fetchBranches(),
-        fetchVersions('stable'),
-        fetchVersions('dev'),
-        loadWarnings(),
-      ])
-      
-      useVersionStore.setState({ initialized: true, loading: false })
-    }
-    
-    initData()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentEnvId])
+    reset()
+    void fetchCurrentVersion()
+    void fetchRemoteInfo()
+    void fetchVersions('dev')
+    void loadWarnings()
+    void fetchVersions('stable')
+  }, [currentEnvId, fetchCurrentVersion, fetchRemoteInfo, fetchVersions, loadWarnings, reset])
 
   const handleLoadMore = useCallback(() => {
     const currentPagination = pagination[activeTab]
-    if (currentPagination.hasMore && !currentPagination.loading && !loading) {
+    if (versions[activeTab].length && currentPagination.hasMore && !currentPagination.loading && !listErrors[activeTab] && !loading) {
       loadMore(activeTab)
     }
-  }, [activeTab, pagination, loading, loadMore])
+  }, [activeTab, pagination, loading, listErrors, loadMore, versions])
 
   useEffect(() => {
     const observer = new IntersectionObserver(
@@ -145,14 +120,7 @@ function VersionManagePageContent() {
     }
   }, [handleLoadMore])
 
-  const handleRefresh = async () => {
-    setIsRefreshing(true)
-    try {
-      await refreshVersions()
-    } finally {
-      setIsRefreshing(false)
-    }
-  }
+  const handleRefresh = () => refreshVersions(activeTab)
 
   const handleTabChange = (tab: TabType) => {
     if (tab === 'dev' && warnings.devVersionWarning) {
@@ -182,6 +150,8 @@ function VersionManagePageContent() {
   }
 
   const currentVersions = versions[activeTab]
+  const isRefreshing = pagination[activeTab].loading
+  const listError = listErrors[activeTab]
   
   if (isDesktopEnv) {
     return (
@@ -201,43 +171,6 @@ function VersionManagePageContent() {
     )
   }
   
-  if (gitOwnershipError) {
-    return (
-      <div className="h-full">
-        <GitOwnershipError
-          repoPath={currentEnv?.general?.comfyuiPath || ''}
-          onFix={fixGitOwnership}
-          isFixing={isFixing}
-        />
-      </div>
-    )
-  }
-  
-  if (error && currentVersions.length === 0 && !loading) {
-    let errorType: 'network' | 'branch_not_found' | 'no_tags' | 'no_commits' | 'unknown' = 'unknown'
-    
-    if (error.includes('网络') || error.includes('连接')) {
-      errorType = 'network'
-    } else if (error.includes('分支') && error.includes('不存在')) {
-      errorType = 'branch_not_found'
-    } else if (error.includes('没有任何标签')) {
-      errorType = 'no_tags'
-    } else if (error.includes('没有任何提交')) {
-      errorType = 'no_commits'
-    }
-    
-    return (
-      <div className="h-full">
-        <GitErrorAlert
-          errorType={errorType}
-          error={error}
-          repoPath={currentEnv?.general?.comfyuiPath || ''}
-          onRefresh={handleRefresh}
-        />
-      </div>
-    )
-  }
-
   const formatDate = (timestamp: string) => {
     return new Date(timestamp).toLocaleString()
   }
@@ -339,8 +272,30 @@ function VersionManagePageContent() {
         devTotalCached={pagination.dev.totalCached}
       />
 
+      {listError?.errorType === 'ownership' ? (
+        <GitOwnershipError
+          repoPath={listError.repoPath || currentEnv?.general?.comfyuiPath || ''}
+          onFix={fixGitOwnership}
+          isFixing={isFixing}
+        />
+      ) : listError?.errorType && (
+        currentVersions.length === 0 ? (
+          <GitErrorAlert
+            errorType={listError.errorType}
+            error={listError.error || ''}
+            branch={listError.branch}
+            repoPath={listError.repoPath}
+            onRefresh={handleRefresh}
+          />
+        ) : (
+          <div role="alert" className="rounded-xl border border-danger/50 bg-danger/10 p-4">
+            <p className="whitespace-pre-wrap break-words text-sm text-danger">{listError.error}</p>
+          </div>
+        )
+      )}
+
       <div className="space-y-4">
-        {!initialized ? (
+        {currentVersions.length === 0 && isRefreshing ? (
           <div className={cn(
             'grid gap-4',
             activeTab === 'stable' ? 'grid-cols-5' : 'grid-cols-1'
@@ -354,7 +309,7 @@ function VersionManagePageContent() {
               </div>
             ))}
           </div>
-        ) : currentVersions.length === 0 ? (
+        ) : currentVersions.length === 0 ? (!listError && (
           <div className="py-16 text-center">
             <div className="inline-flex flex-col items-center gap-4">
               <div className="flex size-20 items-center justify-center rounded-full bg-muted">
@@ -367,7 +322,7 @@ function VersionManagePageContent() {
               </div>
             </div>
           </div>
-        ) : activeTab === 'stable' ? (
+        )) : activeTab === 'stable' ? (
           <div className="grid grid-cols-5 gap-4">
             {currentVersions.map((version) => (
               <StableVersionBadge

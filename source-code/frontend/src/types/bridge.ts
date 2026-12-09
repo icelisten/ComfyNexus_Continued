@@ -122,7 +122,7 @@ export interface PyWebViewAPI {
     requires_force?: boolean  // 是否需要强制切换（本地有修改）
     stashed?: boolean  // 是否已暂存本地文件到 stash
   }>;
-  rollback_version: (commitHash: string) => Promise<{
+  rollback_version: (commitHash: string, versionType?: 'stable' | 'dev') => Promise<{
     success: boolean
     message: string
   }>;

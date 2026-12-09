@@ -49,9 +49,6 @@ export default function RemoteAddressBar() {
     branches, 
     updateRemoteUrl, 
     switchBranch, 
-    fetchCurrentVersion,
-    fetchBranches,
-    refreshVersions,
     loading 
   } = useVersionStore()
   
@@ -102,12 +99,6 @@ export default function RemoteAddressBar() {
       if (editBranch !== branches?.currentBranch) {
         await switchBranch(editBranch)
       }
-      
-      await Promise.all([
-        fetchCurrentVersion(),
-        fetchBranches(),
-        refreshVersions(),
-      ])
       
       setIsEditing(false)
       setUrlError('')

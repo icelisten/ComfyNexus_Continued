@@ -3240,7 +3240,7 @@ class Api:
         """
         return self._version_controller.switch_version(version_id, version_type, force)
     
-    def rollback_version(self, commit_hash):
+    def rollback_version(self, commit_hash, version_type=None):
         """
         回退到指定版本
         
@@ -3250,7 +3250,7 @@ class Api:
         Returns:
             dict: 回退结果
         """
-        return self._version_controller.rollback_version(commit_hash)
+        return self._version_controller.rollback_version(commit_hash, version_type)
     
     def update_dependencies(self):
         """
